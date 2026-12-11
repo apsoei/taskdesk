@@ -4,10 +4,21 @@
 //   POST   /api/sounds?name=…     the file as the body (at most 1 MB) → the sound
 //   DELETE /api/sounds/:id        the one who added it, or an admin
 import fs from 'node:fs';
+import { pipeline } from 'node:stream';
 import type { Router } from './router.ts';
 import { json, route } from './router.ts';
 import { isAdmin } from '../authz.ts';
 import { addSound, listSounds, removeSound, soundFile, SOUND_MAX } from '../sounds.ts';
+
+/** A regular file this process can open. A directory, or a file it may not read, is not a sound to send. */
+function streamable(file: string): boolean {
+  try {
+    fs.accessSync(file, fs.constants.R_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
 
 export function register(router: Router) {
   router.add(async (ctx, req, res, url) => {
@@ -28,9 +39,12 @@ export function register(router: Router) {
       }
       if (parts.length === 3 && method === 'GET') {
         const f = soundFile(parts[2]);
-        if (!f) return json(res, 404, { error: 'No such sound.' });
+        // Unreadable or not a file (EACCES, EISDIR): the same 404 as a missing sound. Streaming it
+        // would emit 'error' on the ReadStream and, with pipe() and no listener, exit the process.
+        if (!f || !streamable(f.file)) return json(res, 404, { error: 'No such sound.' });
         res.writeHead(200, { 'content-type': f.type, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' });
-        fs.createReadStream(f.file).pipe(res);
+        // pipeline: a read error (the file went away) ends the response instead of an unhandled 'error' event.
+        pipeline(fs.createReadStream(f.file), res, () => {});
         return true;
       }
       if (parts.length === 3 && method === 'DELETE') {
